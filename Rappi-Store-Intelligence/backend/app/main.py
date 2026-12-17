@@ -5,8 +5,17 @@ from pydantic import BaseModel, Field
 from typing import Optional
 import os
 import httpx
+import logging
 
 from .analytics import Analytics
+
+
+# ============================================================
+# CONFIGURACIÓN DE LOGS
+# ============================================================
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("rappi-chat")
 
 
 # ============================================================
@@ -229,7 +238,14 @@ def deterministic_tool(message, start, end):
 
 @app.post("/api/chat")
 async def chat(req: ChatRequest):
+
     msg = req.message.strip()
+
+    if not msg:
+        raise HTTPException(
+            status_code=400,
+            detail="El mensaje no puede estar vacío."
+        )
 
     if len(msg) > 1000:
         raise HTTPException(
@@ -237,12 +253,15 @@ async def chat(req: ChatRequest):
             detail="Mensaje demasiado largo"
         )
 
+    # Ejecutar primero la herramienta analítica de Python.
     tool, data = deterministic_tool(
         msg,
         req.start,
         req.end
     )
 
+    # Las preguntas fuera del alcance del dataset
+    # no necesitan consultar Gemini.
     if tool == "scope":
         return {
             "mode": "fallback",
@@ -251,28 +270,45 @@ async def chat(req: ChatRequest):
             "answer": data["answer"]
         }
 
+    # Configuración de Gemini.
     api_key = os.getenv("GEMINI_API_KEY")
     model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 
+    # Si no hay API key, utilizar Python.
     if not api_key:
+        logger.warning(
+            "GEMINI_API_KEY no está configurada en el entorno."
+        )
+
         return {
             "mode": "fallback",
             "tool": tool,
             "data": data,
-            "answer": fallback_answer(tool, data)
+            "answer": fallback_answer(tool, data),
+            "warning": "No se encontró GEMINI_API_KEY en el backend."
         }
 
+    # Instrucciones del asistente.
     system = (
-        "Eres Rappi Data Assistant. Explica exclusivamente "
-        "los resultados JSON suministrados por Python. "
-        "No recalcules, no inventes cifras ni causas. "
-        "Si faltan datos, dilo. El dataset es una serie "
-        "agregada, no contiene tiendas individuales."
+        "Eres Rappi Data Assistant, un analista experto "
+        "en inteligencia de datos y monitoreo de disponibilidad. "
+        "Responde en español, de forma profesional, clara y precisa. "
+        "Explica exclusivamente los resultados JSON suministrados "
+        "por Python. No inventes cifras, no inventes causas "
+        "operativas y no recalcules los indicadores. "
+        "Si faltan datos, dilo explícitamente. "
+        "El dataset contiene una serie temporal agregada y "
+        "no contiene identificadores de tiendas individuales. "
+        "Distingue entre correlación y causalidad. "
+        "Ofrece conclusiones útiles basadas únicamente "
+        "en los resultados proporcionados."
     )
 
     payload = {
         "system_instruction": {
-            "parts": [{"text": system}]
+            "parts": [
+                {"text": system}
+            ]
         },
         "contents": [
             {
@@ -280,10 +316,10 @@ async def chat(req: ChatRequest):
                 "parts": [
                     {
                         "text": (
-                            f"Pregunta: {msg}\n"
-                            f"Herramienta autorizada ejecutada "
-                            f"por Python: {tool}\n"
-                            f"Resultado JSON: {str(data)[:18000]}"
+                            f"Pregunta del usuario: {msg}\n\n"
+                            f"Herramienta ejecutada por Python: {tool}\n\n"
+                            f"Datos analíticos obtenidos:\n"
+                            f"{str(data)[:18000]}"
                         )
                     }
                 ]
@@ -291,23 +327,73 @@ async def chat(req: ChatRequest):
         ],
         "generationConfig": {
             "temperature": 0.2,
-            "maxOutputTokens": 500
+            "maxOutputTokens": 700
         }
     }
 
+    # Consultar Gemini.
     try:
-        async with httpx.AsyncClient(timeout=12) as client:
+
+        logger.info(
+            "Consultando Gemini. Modelo: %s | Herramienta: %s",
+            model,
+            tool
+        )
+
+        async with httpx.AsyncClient(timeout=30) as client:
+
             response = await client.post(
                 f"https://generativelanguage.googleapis.com/"
                 f"v1beta/models/{model}:generateContent",
-                headers={"x-goog-api-key": api_key},
+                headers={
+                    "x-goog-api-key": api_key
+                },
                 json=payload
             )
 
             response.raise_for_status()
             body = response.json()
 
-        answer = body["candidates"][0]["content"]["parts"][0]["text"]
+        # Validar candidatos.
+        candidates = body.get("candidates", [])
+
+        if not candidates:
+            logger.error(
+                "Gemini no devolvió candidatos. Respuesta: %s",
+                str(body)[:3000]
+            )
+
+            raise ValueError(
+                "Gemini no devolvió una respuesta válida."
+            )
+
+        # Extraer texto generado.
+        parts = (
+            candidates[0]
+            .get("content", {})
+            .get("parts", [])
+        )
+
+        answer = "\n".join(
+            part["text"]
+            for part in parts
+            if "text" in part
+        ).strip()
+
+        if not answer:
+            logger.error(
+                "Gemini devolvió una respuesta sin texto: %s",
+                str(body)[:3000]
+            )
+
+            raise ValueError(
+                "Gemini devolvió una respuesta vacía."
+            )
+
+        logger.info(
+            "Gemini respondió correctamente. Modelo: %s",
+            model
+        )
 
         return {
             "mode": "ai",
@@ -316,15 +402,60 @@ async def chat(req: ChatRequest):
             "answer": answer
         }
 
-    except Exception:
+    except httpx.HTTPStatusError as e:
+
+        status = e.response.status_code
+        detail = e.response.text[:2000]
+
+        logger.error(
+            "Error HTTP de Gemini. Código: %s. Detalle: %s",
+            status,
+            detail
+        )
+
         return {
             "mode": "fallback",
             "tool": tool,
             "data": data,
             "answer": fallback_answer(tool, data),
             "warning": (
-                "Gemini no disponible; se utilizó "
-                "el motor numérico local."
+                f"Gemini devolvió un error HTTP {status}. "
+                "Consulta los logs del backend."
+            )
+        }
+
+    except httpx.TimeoutException:
+
+        logger.exception(
+            "Tiempo de espera agotado al consultar Gemini."
+        )
+
+        return {
+            "mode": "fallback",
+            "tool": tool,
+            "data": data,
+            "answer": fallback_answer(tool, data),
+            "warning": (
+                "Gemini excedió el tiempo de respuesta. "
+                "Se utilizó el motor numérico local."
+            )
+        }
+
+    except Exception as e:
+
+        logger.exception(
+            "Error inesperado al consultar Gemini: %s",
+            str(e)
+        )
+
+        return {
+            "mode": "fallback",
+            "tool": tool,
+            "data": data,
+            "answer": fallback_answer(tool, data),
+            "warning": (
+                "Gemini no pudo generar una respuesta. "
+                "Se utilizó el motor numérico local."
             )
         }
 
